@@ -1,0 +1,15 @@
+menu "Hardware Cabinet"
+
+    config CABINET_LED_GPIO
+        int "WS2812 data GPIO"
+        default 4
+        help
+            GPIO that drives the WS2812 strip data line. Pick a free header pin
+            and add a 3.3V to 5V level shifter (e.g. 74AHCT125) in front of the strip.
+
+    config CABINET_LED_COUNT
+        int "Number of LEDs (drawers)"
+        default 8
+        range 1 256
+
+endmenu

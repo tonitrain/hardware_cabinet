@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.4"
+  espressif/esp32_p4_function_ev_board: "^5.2.4"
+  espressif/led_strip: "^3.0.0"

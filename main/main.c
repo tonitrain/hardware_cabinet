@@ -1,0 +1,135 @@
+#include <stdio.h>
+#include "esp_log.h"
+#include "esp_err.h"
+#include "esp_check.h"
+#include "sdkconfig.h"
+#include "bsp/esp-bsp.h"
+#include "lvgl.h"
+#include "led_strip.h"
+
+static const char *TAG = "cabinet";
+
+static led_strip_handle_t s_strip;
+static int s_led_pos = -1;
+static lv_obj_t *s_touch_label;
+static lv_obj_t *s_led_label;
+static int s_touch_count;
+
+static esp_err_t led_init(void)
+{
+    led_strip_config_t strip_cfg = {
+        .strip_gpio_num = CONFIG_CABINET_LED_GPIO,
+        .max_leds = CONFIG_CABINET_LED_COUNT,
+        .led_model = LED_MODEL_WS2812,
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+    };
+    led_strip_rmt_config_t rmt_cfg = {
+        .resolution_hz = 10 * 1000 * 1000,
+    };
+    ESP_RETURN_ON_ERROR(led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &s_strip), TAG, "led strip init");
+    return led_strip_clear(s_strip);
+}
+
+static void led_show(int pos)
+{
+    led_strip_clear(s_strip);
+    if (pos >= 0) {
+        led_strip_set_pixel(s_strip, pos, 0, 40, 0);
+    }
+    led_strip_refresh(s_strip);
+}
+
+/* LVGL event callbacks run inside the LVGL task, which already holds the display lock. */
+static void on_touch_btn(lv_event_t *e)
+{
+    s_touch_count++;
+    lv_label_set_text_fmt(s_touch_label, "Touch OK: %d", s_touch_count);
+}
+
+static void on_led_next(lv_event_t *e)
+{
+    s_led_pos = (s_led_pos + 1) % CONFIG_CABINET_LED_COUNT;
+    led_show(s_led_pos);
+    lv_label_set_text_fmt(s_led_label, "LED %d / %d on (GPIO %d)", s_led_pos + 1,
+                          CONFIG_CABINET_LED_COUNT, CONFIG_CABINET_LED_GPIO);
+}
+
+static void on_led_off(lv_event_t *e)
+{
+    s_led_pos = -1;
+    led_show(-1);
+    lv_label_set_text(s_led_label, "LED off");
+}
+
+static lv_obj_t *add_button(lv_obj_t *parent, const char *text, lv_event_cb_t cb)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, 260, 90);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_28, 0);
+    lv_label_set_text(lbl, text);
+    lv_obj_center(lbl);
+    return btn;
+}
+
+static lv_obj_t *add_label(lv_obj_t *parent, const char *text)
+{
+    lv_obj_t *lbl = lv_label_create(parent);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_28, 0);
+    lv_label_set_text(lbl, text);
+    return lbl;
+}
+
+static void build_ui(const char *sd_status)
+{
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_set_flex_flow(scr, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(scr, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(scr, 16, 0);
+
+    add_label(scr, "Hardware Cabinet - M0");
+    s_touch_label = add_label(scr, "Touch OK: 0");
+    add_button(scr, "Tap me", on_touch_btn);
+    add_label(scr, sd_status);
+    s_led_label = add_label(scr, "LED off");
+
+    lv_obj_t *row = lv_obj_create(scr);
+    lv_obj_set_size(row, 560, 110);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    add_button(row, "LED next", on_led_next);
+    add_button(row, "LED off", on_led_off);
+}
+
+void app_main(void)
+{
+    char sd_status[96];
+
+    esp_err_t err = bsp_sdcard_mount();
+    if (err == ESP_OK) {
+        snprintf(sd_status, sizeof(sd_status), "SD card: mounted at %s", BSP_SD_MOUNT_POINT);
+    } else {
+        snprintf(sd_status, sizeof(sd_status), "SD card: not available (%s)", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "%s", sd_status);
+
+    err = led_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "LED init failed: %s", esp_err_to_name(err));
+    }
+
+    lv_display_t *disp = bsp_display_start();
+    if (disp == NULL) {
+        ESP_LOGE(TAG, "display init failed");
+        return;
+    }
+    bsp_display_brightness_set(100);
+
+    bsp_display_lock(0);
+    build_ui(sd_status);
+    bsp_display_unlock();
+    ESP_LOGI(TAG, "M0 UI ready");
+}
