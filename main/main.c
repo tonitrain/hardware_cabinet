@@ -7,6 +7,7 @@
 #include "lvgl.h"
 #include "led_strip.h"
 #include "pcb_ui.h"
+#include "esp_lcd_touch_gt911.h"
 
 static const char *TAG = "cabinet";
 
@@ -17,6 +18,24 @@ static lv_obj_t *s_led_label;
 static int s_touch_count;
 
 static lv_obj_t *s_diagnostics, *s_navigator;
+
+static void log_touch_geometry(void)
+{
+    if (bsp_i2c_init() != ESP_OK) return;
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS,
+        .scl_speed_hz = 100000,
+    };
+    i2c_master_dev_handle_t touch;
+    if (i2c_master_bus_add_device(bsp_i2c_get_handle(), &cfg, &touch) != ESP_OK) return;
+    const uint8_t addr[] = {0x80, 0x48};
+    uint8_t size[4];
+    if (i2c_master_transmit_receive(touch, addr, sizeof(addr), size, sizeof(size), 100) == ESP_OK)
+        ESP_LOGI(TAG, "GT911 configured touch area: %u x %u", size[0] | (size[1] << 8),
+                 size[2] | (size[3] << 8));
+    i2c_master_bus_rm_device(touch);
+}
 
 static void show_diagnostics(void)
 {
@@ -139,6 +158,7 @@ void app_main(void)
         ESP_LOGE(TAG, "LED init failed: %s", esp_err_to_name(err));
     }
 
+    log_touch_geometry();
     lv_display_t *disp = bsp_display_start();
     if (disp == NULL) {
         ESP_LOGE(TAG, "display init failed");

@@ -249,18 +249,23 @@ static void load_board(const char *name)
     if (!path) { lv_label_set_text(ui.message, "Out of memory"); return; }
     pcb_file_t file;
     if (!pcb_file_load(&file, path, ui.state_dir, error, sizeof(error))) {
+        printf("PCB open failed (%s)\n", error);
         lv_label_set_text(ui.message, error); free(path); return;
     }
     pcb_nav_t *nav = pcb_nav_open(file.board, file.version, file.base, error, sizeof(error));
     pcb_scene_t *scene = nav ? pcb_scene_create(file.board) : NULL;
     if (!scene) {
         if (nav) snprintf(error, sizeof(error), "Out of memory preparing board geometry");
+        printf("PCB navigation failed: %s: %s\n", path, error);
         lv_label_set_text(ui.message, error);
         pcb_nav_free(nav); pcb_file_close(&file); free(path); return;
     }
     pcb_trace_free(ui.trace); ui.trace = NULL;
     pcb_scene_free(ui.scene); pcb_nav_free(ui.nav); pcb_file_close(&ui.file); free(path);
     ui.file = file; ui.nav = nav; ui.scene = scene; ui.net_mode = NET_OFF;
+    printf("PCB %s (%s): %zu components, %zu pads, %zu nets\n", name,
+           file.cache_hit ? "cached" : "parsed", file.board->component_count,
+           file.board->pad_count, file.board->net_count);
     memset(ui.copper, 0, sizeof(ui.copper));
     ui.copper[1] = ui.copper[2] = true;
     for (size_t i = 0; i < file.board->graphic_count; ++i) {
@@ -293,7 +298,7 @@ static void file_button(const char *name)
     lv_obj_add_event_cb(b, select_file, LV_EVENT_CLICKED, NULL);
 }
 
-void pcb_ui_files(void)
+static bool list_files(void)
 {
     lv_obj_add_flag(ui.workspace, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(ui.picker, LV_OBJ_FLAG_HIDDEN);
@@ -301,17 +306,23 @@ void pcb_ui_files(void)
     lv_label_set_text(ui.message, "Choose a PCB source");
     enabled(CANCEL, ui.scene != NULL);
     size_t count = 0;
+    bool has_default = false;
     if (*ui.initial) {
         char *path = join(ui.root, ui.initial);
         struct stat st;
-        if (path && stat(path, &st) == 0 && S_ISREG(st.st_mode)) { file_button(ui.initial); ++count; }
+        if (path && stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            file_button(ui.initial);
+            ++count;
+            has_default = true;
+        }
         free(path);
     }
     DIR *dir = opendir(ui.root);
-    if (!dir) { lv_label_set_text(ui.message, strerror(errno)); return; }
+    if (!dir) { lv_label_set_text(ui.message, strerror(errno)); return has_default; }
     struct dirent *ent;
     while ((ent = readdir(dir))) {
         const char *s = ent->d_name, *ext = strrchr(s, '.');
+        printf("SD entry: %s%s\n", s, ent->d_type == DT_DIR ? "/" : "");
         if (s[0] == '.' || !ext || strcasecmp(ext, ".json") || !strcmp(s, ui.initial)) continue;
         char *path = join(ui.root, s);
         struct stat st;
@@ -319,13 +330,19 @@ void pcb_ui_files(void)
         free(path);
     }
     closedir(dir);
-    if (!count) lv_label_set_text(ui.message, "No PCB JSON files found");
+    if (!count) lv_label_set_text(ui.message,
+        "No PCB JSON files found. Copy an EasyEDA Standard PCB source (.json) to the SD card root.");
+    return has_default;
+}
+
+void pcb_ui_files(void)
+{
+    list_files();
 }
 
 void pcb_ui_open_default(void)
 {
-    pcb_ui_files();
-    if (*ui.initial) load_board(ui.initial);
+    if (list_files()) load_board(ui.initial);
 }
 
 static void on_action(lv_event_t *e)
