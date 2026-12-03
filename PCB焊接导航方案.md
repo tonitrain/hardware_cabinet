@@ -16,7 +16,7 @@
 
 优先采用板端解析。第一次打开文件时，P4 从 SD 卡分段读取，按文件格式提取板图和电气信息，再把解析结果缓存到卡上。再次打开时校验源文件版本和缓存格式，匹配即可复用。焊接进度按板文件版本单独保存；换版后应重新确认焊点映射，避免把旧进度套到改过位置的焊盘上。
 
-文件格式决定能提供哪些功能。当前还没有拿到样例，解析器选型待确认。
+文件格式决定能提供哪些功能。现已实现嘉立创 EDA 标准版独立 PCB 源文件（JSON）的流式读取，支持新旧两种文件头。专业版、压缩工程包和 Gerber 的导入仍待实现。
 
 | 卡里的文件 | 处理方式 |
 | --- | --- |
@@ -50,4 +50,52 @@
 | 3. 逐点焊接 | 连续完成两个焊点，高亮和计数同步前进；跳过、撤销与重新打开文件后，进度正确。 |
 | 4. 网络显示 | 选取同一元件上分属不同网络的两个焊盘，切换后高亮随之改变；再用一条经过过孔的走线核对跨层显示。局部追踪增加同网未布通和铺铜避空样例。 |
 
-下一步需要 SD 卡里 PCB 文件的完整文件名、扩展名，最好有一份可用于比对的样例。拿到样例后，先确定板端能直接读出哪些几何和网络字段，再定解析器与首版支持范围。
+## 在电脑上试用焊接导航
+
+电脑模拟器和固件共用同一个 LVGL 界面、绘图、追踪和进度存储实现。构建需要 CMake、SDL2 和 LVGL 9.2.2 源码。在仓库根目录运行以下命令，把 `LVGL_DIR` 改为本地源码目录。[LVGL 9.2.2](https://github.com/lvgl/lvgl/releases/tag/v9.2.2)
+
+```sh
+cmake -S tools/simulator -B build/simulator -DLVGL_DIR=/path/to/lvgl-9.2.2
+cmake --build build/simulator --parallel
+mkdir -p build/pcb-state
+build/simulator/cabinet_sim tests/fixtures/navigation.json build/pcb-state
+```
+
+模拟器从第一个参数打开板图，并在第二个参数指定的目录保存缓存和进度。固件在 SD 卡挂载后默认打开卡根目录的 `board.json`。文件选择页列出同目录里的 JSON 文件，并保留 `menuconfig → Hardware Cabinet` 中指定的相对路径。固件的文件选择页还可以返回原有的触摸和灯带诊断界面。
+
+| 操作 | 界面行为 |
+| --- | --- |
+| `Start soldering`、`Done + next` | 按位号和引脚的自然顺序定位，每个焊盘有自己的记录。自由焊盘排在元件之后。黄色圆环和十字标出当前落点。 |
+| `Skip`、`Undo` | 暂停当前点并继续本轮，剩下的待焊点会轮回。可撤销最近一步，重新打开后仍可撤销。 |
+| `Net` | 在关闭、整网和局部追踪之间切换。青色跟随当前焊盘和所选铜层。局部追踪考虑实际线宽、通孔、电镀和铺铜避空。缺少填充结果、未支持的几何或仅部分可达的多岛铺铜，会给出 `unconfirmed` 计数。 |
+| 拖动、`+`、`-`、`Fit`、`Locate` | 平移、缩放、看整板或回到当前焊点。铺铜以轮廓线显示，包括源数据中的孔洞。 |
+| `Side`、`Layer` | 翻面时板图、落点和网络一起镜像。铜层可单独切换到顶层、底层和有数据的内层。 |
+
+同一源文件版本复用 `PCBDATA` 下的二进制解析缓存。每次打开先按源文件内容计算指纹，再检查缓存格式及校验值。损坏的缓存会从 JSON 重建。完成、跳过和撤销会交替写入两份带校验的进度快照，保存失败时保留上一步。换版会启用独立进度，重新打开原版本可恢复原来的位置。
+
+在无屏幕的电脑上，可运行同一界面的按钮和绘制回归测试。以下测试需要一个新的空进度目录。
+
+```sh
+cmake --build build/simulator --target pcb_ui_test
+build/simulator/pcb_ui_test "$(mktemp -d)"
+```
+
+## 在电脑上验证解析器
+
+在仓库根目录运行以下命令，只需 C11 编译器。把最后一行的样例路径换成自己的标准版 PCB JSON，即可查看每个焊盘的独立 ID、元件位号、引脚、网络、层和毫米坐标。
+
+```sh
+cc -std=c11 -O2 -Imain main/pcb.c main/pcb_json.c tools/pcb_inspect.c -o /tmp/pcb_inspect
+/tmp/pcb_inspect --pads tests/fixtures/navigation.json
+```
+
+去掉 `--pads` 可只看对象统计。随仓库的小板包含顶层、底层和通孔焊盘，以及一条通过过孔进入内层的走线。回归测试运行方式如下。
+
+```sh
+cc -std=c11 -Imain main/pcb.c main/pcb_json.c tests/pcb_test.c -o /tmp/pcb_test
+/tmp/pcb_test
+```
+
+固件和电脑工具共用解析接口。板内采用标准版的原始坐标系，每单位为 0.254 mm，封装内的焊盘已包含放置与旋转。未知图元计入跳过数量，单条解码后的图元记录上限为 2 MiB。[解析接口](main/pcb.h)
+
+用官方旧版样例和两块公开的标准版 6.5.34 板图做过主机核对。后续拿到自己的设计文件，可直接用相同命令检查导出格式和焊盘归属。[官方样例](https://gist.github.com/dillonHe/279c55659bb7065258b6) · [KiCad 收录的实板样例](https://github.com/KiCad/kicad-source-mirror/tree/master/qa/data/pcbnew/plugins/easyeda)

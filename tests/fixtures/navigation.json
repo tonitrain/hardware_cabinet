@@ -1,0 +1,23 @@
+{
+  "layers": [
+    "1~TopLayer~#FF0000~true~true~true", "2~BottomLayer~#0000FF~true~false~true",
+    "3~TopSilkLayer~#FFCC00~true~false~true", "4~BottomSilkLayer~#66CC33~true~false~true",
+    "10~BoardOutline~#FF00FF~true~false~true", "11~Multi-Layer~#C0C0C0~true~false~true",
+    "21~Inner1~#993300~true~false~true", "Hole~Hole~#222222~false~false~true"
+  ],
+  "shape": [
+    "LIB~100~80~package`RES-0603`~90~~gge10~1#@$TEXT~P~102~70~0.6~0~~3~~4~R12~~~gge11#@$PAD~RECT~100~77~5~3~1~3V3~1~0~~90~gge12#@$PAD~RECT~100~83~5~3~1~LED_A~2~0~~90~gge13",
+    "LIB~120~80~package`CUSTOM`~180~~gge20~2#@$PAD~POLYGON~117~80~4~4~2~LED_A~A~0~115 78 119 78 119 82 115 82~180~gge21#@$PAD~OVAL~123~80~8~4~11~~A~1~~180~gge22~4~122 80 124 80~Y#@$TEXT~P~115~75~0.6~0~1~4~~4~D1~~~gge23",
+    "PAD~ELLIPSE~115~90~3~3~1~~TP~0~~0~gge30",
+    "TRACK~0.6~1~LED_A~100 83 105 83 108 86~gge40",
+    "VIA~108~86~2.6~LED_A~0.6~gge41",
+    "TRACK~0.8~21~LED_A~108 86 117 80~gge42",
+    "TRACK~1~10~~92 68 130 68 130 92 96 92~gge43",
+    "ARC~1~10~~M96 92A4 4 0 0 1 92 88~~gge44",
+    "TRACK~1~10~~92 88 92 68~gge45",
+    "COPPERAREA~1~2~LED_A~M110 74L128 74 128 88 110 88Z~1~solid~gge50~direct~none~[[\"M111 75L127 75 127 87 111 87Z\",\"M112 76L112 77 113 77 113 76Z\"]]",
+    "COPPERAREA~1~1~3V3~M98 74L102 74 102 80 98 80Z~1~solid~gge51~direct~none~[]",
+    "DIMENSION~3~M92 66L130 66~gge60"
+  ],
+  "head": {"docType": "3", "editorVersion": "6.5.34"}
+}

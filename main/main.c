@@ -6,6 +6,7 @@
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
 #include "led_strip.h"
+#include "pcb_ui.h"
 
 static const char *TAG = "cabinet";
 
@@ -14,6 +15,20 @@ static int s_led_pos = -1;
 static lv_obj_t *s_touch_label;
 static lv_obj_t *s_led_label;
 static int s_touch_count;
+
+static lv_obj_t *s_diagnostics, *s_navigator;
+
+static void show_diagnostics(void)
+{
+    lv_screen_load(s_diagnostics);
+}
+
+static void open_navigator(lv_event_t *e)
+{
+    (void)e;
+    lv_screen_load(s_navigator);
+    pcb_ui_files();
+}
 
 static esp_err_t led_init(void)
 {
@@ -32,6 +47,7 @@ static esp_err_t led_init(void)
 
 static void led_show(int pos)
 {
+    if (!s_strip) return;
     led_strip_clear(s_strip);
     if (pos >= 0) {
         led_strip_set_pixel(s_strip, pos, 0, 40, 0);
@@ -92,6 +108,7 @@ static void build_ui(const char *sd_status)
     s_touch_label = add_label(scr, "Touch OK: 0");
     add_button(scr, "Tap me", on_touch_btn);
     add_label(scr, sd_status);
+    if (s_navigator) add_button(scr, "PCB navigator", open_navigator);
     s_led_label = add_label(scr, "LED off");
 
     lv_obj_t *row = lv_obj_create(scr);
@@ -109,7 +126,8 @@ void app_main(void)
     char sd_status[96];
 
     esp_err_t err = bsp_sdcard_mount();
-    if (err == ESP_OK) {
+    bool mounted = err == ESP_OK;
+    if (mounted) {
         snprintf(sd_status, sizeof(sd_status), "SD card: mounted at %s", BSP_SD_MOUNT_POINT);
     } else {
         snprintf(sd_status, sizeof(sd_status), "SD card: not available (%s)", esp_err_to_name(err));
@@ -129,7 +147,21 @@ void app_main(void)
     bsp_display_brightness_set(100);
 
     bsp_display_lock(0);
+    s_diagnostics = lv_screen_active();
+
+    if (mounted) {
+        s_navigator = lv_obj_create(NULL);
+        if (s_navigator && !pcb_ui_create(s_navigator, BSP_SD_MOUNT_POINT, CONFIG_CABINET_PCB_FILENAME,
+                                          BSP_SD_MOUNT_POINT, show_diagnostics)) {
+            lv_obj_delete(s_navigator);
+            s_navigator = NULL;
+        }
+    }
     build_ui(sd_status);
+    if (s_navigator) {
+        lv_screen_load(s_navigator);
+        pcb_ui_open_default();
+    }
     bsp_display_unlock();
-    ESP_LOGI(TAG, "M0 UI ready");
+    ESP_LOGI(TAG, "Cabinet UI ready");
 }
