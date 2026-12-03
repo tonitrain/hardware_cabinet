@@ -18,6 +18,7 @@ typedef struct {
 } pcb_view_t;
 
 void pcb_view_fit(pcb_view_t *view, const pcb_scene_t *scene, int width, int height);
+/* Center and fit the footprint owning this pad. A free pad uses its own outline. */
 void pcb_view_focus(pcb_view_t *view, const pcb_scene_t *scene, size_t pad);
 void pcb_view_pan(pcb_view_t *view, double dx_pixels, double dy_pixels);
 void pcb_view_zoom(pcb_view_t *view, double factor);
@@ -33,7 +34,8 @@ typedef struct {
 #define PCB_COLOR_TARGET 0xffda48u
 
 /* current is a board pad index or PCB_NONE. With show_net, NULL masks mean
- * whole-net mode. For local trace pass board-indexed masks for all 3 arrays. */
+ * whole-net mode. Local tracing uses board-indexed masks. The renderer ignores
+ * the via mask because vias are hidden on every layer. */
 void pcb_view_draw(const pcb_scene_t *scene, const pcb_view_t *view,
                    size_t current, bool show_net,
                    const uint8_t *pads, const uint8_t *vias, const uint8_t *graphics,

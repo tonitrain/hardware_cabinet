@@ -159,7 +159,16 @@ void app_main(void)
     }
 
     log_touch_geometry();
-    lv_display_t *disp = bsp_display_start();
+    const bsp_display_cfg_t display_cfg = {
+        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
+        .buffer_size = BSP_LCD_H_RES * BSP_LCD_V_RES,
+        .double_buffer = true,
+        .hw_cfg = {
+            .dsi_bus = {.lane_bit_rate_mbps = BSP_LCD_MIPI_DSI_LANE_BITRATE_MBPS},
+        },
+        .flags = {.buff_spiram = true, .sw_rotate = true},
+    };
+    lv_display_t *disp = bsp_display_start_with_config(&display_cfg);
     if (disp == NULL) {
         ESP_LOGE(TAG, "display init failed");
         return;

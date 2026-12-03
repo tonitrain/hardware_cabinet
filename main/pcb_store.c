@@ -1,16 +1,20 @@
 #include "pcb_store.h"
 #include "pcb_private.h"
+#include "pcb_gerber.h"
+#include "pcb_placement.h"
+#include "pcb_probe.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 /* The little-endian payload contains scalars and length-prefixed strings,
  * never pointers or structure padding. Bump the magic when semantics change. */
-#define CACHE_MAGIC "PCBC0001"
+#define CACHE_MAGIC "PCBC0003"
 #define HASH_SEED UINT64_C(14695981039346656037)
 
 static uint64_t hash_bytes(uint64_t h, const void *data, size_t n)
@@ -190,12 +194,6 @@ static void board_payload(codec_t *c)
         number(c, &p->hole_radius); number(c, &p->slot_length);
         points(c, &p->outline); points(c, &p->slot); p->plated = (char)integer(c, p->plated, 1);
     }
-    b->vias = array(c, b->vias, &b->via_count, sizeof(*b->vias), 52);
-    for (size_t i = 0; i < b->via_count && c->ok; ++i) {
-        pcb_via_t *p = b->vias+i;
-        string(c, &p->id); owner_net(c, &p->component, &p->net);
-        point(c, &p->center); number(c, &p->diameter); number(c, &p->hole_radius);
-    }
     b->graphics = array(c, b->graphics, &b->graphic_count, sizeof(*b->graphics), 25);
     for (size_t i = 0; i < b->graphic_count && c->ok; ++i) graphic(c, b->graphics+i);
     uint64_t n = integer(c, b->skipped_shapes, 8);
@@ -256,6 +254,66 @@ static bool fingerprint_file(FILE *file, uint64_t *hash)
     return !ferror(file);
 }
 
+static bool zip_path(const char *path)
+{
+    const char *ext = strrchr(path, '.');
+    return ext && !strcasecmp(ext, ".zip");
+}
+
+/* EasyEDA exports Gerber_<board>_YYYY-MM-DD.zip and
+ * PickAndPlace_<board>_YYYY_MM_DD.xlsx beside each other. Preserve board
+ * names verbatim, including hyphens, and never pair unrelated revisions. */
+static char *placement_path(const char *path)
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (strncasecmp(base, "Gerber_", 7)) return NULL;
+    size_t n = strlen(path), dirlen = (size_t)(base-path);
+    if (n < dirlen + 12) return NULL;
+    char *mate = malloc(n + 16);
+    if (!mate) return NULL;
+    snprintf(mate, n+16, "%.*sPickAndPlace_%.*s.xlsx", (int)dirlen, path,
+             (int)(strlen(base)-11), base+7);
+    size_t len = strlen(mate);
+    if (len >= 16) {
+        char *date = mate + len - 15;
+        bool dated = date[-1] == '_';
+        for (size_t i = 0; dated && i < 10; ++i) {
+            if (i == 4 || i == 7) dated = date[i] == '-';
+            else dated = date[i] >= '0' && date[i] <= '9';
+        }
+        if (dated) date[4] = date[7] = '_';
+    }
+    return mate;
+}
+
+static bool import_fingerprint(FILE *source, const char *mate, bool gerber,
+                               uint64_t *hash, bool *has_mate)
+{
+    uint64_t main_hash;
+    if (fseek(source, 0, SEEK_SET) || !fingerprint_file(source, &main_hash) ||
+        fseek(source, 0, SEEK_SET)) return false;
+    *hash = main_hash;
+    *has_mate = false;
+    if (!gerber) return true;
+    /* Version both manufacturing imports and their progress independently
+     * of the archive alone. Pad identity can depend on the companion. */
+    *hash = hash_bytes(main_hash, "Gerber importer 1", 17);
+    if (!mate) return true;
+    FILE *f = fopen(mate, "rb");
+    if (!f) return errno == ENOENT;
+    uint64_t companion_hash;
+    bool ok = fingerprint_file(f, &companion_hash);
+    fclose(f);
+    if (!ok) return false;
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned char byte = (unsigned char)(companion_hash >> (8*i));
+        *hash = hash_bytes(*hash, &byte, 1);
+    }
+    *has_mate = true;
+    return true;
+}
+
 void pcb_file_close(pcb_file_t *result)
 {
     pcb_free(result->board); free(result->base);
@@ -268,16 +326,19 @@ bool pcb_file_load(pcb_file_t *r, const char *path, const char *dir, char *error
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(error, size, "%s: %s", path, strerror(errno)); return false; }
     uint64_t fingerprint = 0;
-    bool valid_source = fingerprint_file(f, &fingerprint);
+    bool gerber = zip_path(path), has_mate;
+    r->gerber = gerber;
+    char *mate = gerber ? placement_path(path) : NULL;
+    bool valid_source = import_fingerprint(f, mate, gerber, &fingerprint, &has_mate);
     r->version = fingerprint;
-    if (!valid_source || fseek(f, 0, SEEK_SET) != 0) {
-        snprintf(error, size, "Cannot read %s", path); fclose(f); return false;
+    if (!valid_source) {
+        snprintf(error, size, "Cannot read %s or its placement workbook", path); free(mate); fclose(f); return false;
     }
     /* Split the 64-bit fingerprint into two 8.3-compatible components. */
     size_t cap = strlen(dir) + 48;
     char *folder = malloc(cap), *base = malloc(cap), *cache = malloc(cap), *tmp = malloc(cap);
     if (!folder || !base || !cache || !tmp) {
-        free(folder); free(base); free(cache); free(tmp); fclose(f);
+        free(mate); free(folder); free(base); free(cache); free(tmp); fclose(f);
         snprintf(error, size, "Out of memory opening board"); return false;
     }
     snprintf(folder, cap, "%s/PCBDATA", dir);
@@ -291,10 +352,24 @@ bool pcb_file_load(pcb_file_t *r, const char *path, const char *dir, char *error
     r->board = read_cache(cache, r->version);
     r->cache_hit = r->board != NULL;
     if (!r->board) {
-        r->board = pcb_read(f, error, size);
+        if (gerber) {
+            r->board = pcb_gerber_read(path, error, size);
+            if (r->board && ((has_mate && !pcb_placement_load(r->board, mate, error, size)) ||
+                             !pcb_probe_load(r->board, path, error, size))) {
+                pcb_free(r->board);
+                r->board = NULL;
+            }
+            if (r->board && !pcb_gerber_match_outlines(r->board)) {
+                snprintf(error, size, "Out of memory matching component outlines");
+                pcb_free(r->board);
+                r->board = NULL;
+            }
+        } else {
+            r->board = pcb_read(f, error, size);
+        }
         /* Detect a source edited during import before publishing a cache or
          * associating solder progress with a different revision. */
-        if (r->board && (fseek(f, 0, SEEK_SET) || !fingerprint_file(f, &fingerprint) ||
+        if (r->board && (!import_fingerprint(f, mate, gerber, &fingerprint, &has_mate) ||
                          fingerprint != r->version)) {
             pcb_free(r->board);
             r->board = NULL;
@@ -303,7 +378,7 @@ bool pcb_file_load(pcb_file_t *r, const char *path, const char *dir, char *error
         if (r->board && (!writable || !write_cache(r->board, cache, tmp, r->version)))
             snprintf(r->warning, sizeof(r->warning), "Cache unavailable. Check storage before saving progress.");
     }
-    free(tmp); free(cache); free(folder); fclose(f);
+    free(mate); free(tmp); free(cache); free(folder); fclose(f);
     if (!r->board) { pcb_file_close(r); return false; }
     return true;
 }

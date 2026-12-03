@@ -14,12 +14,12 @@ static void load(pcb_file_t *f, const char *path, const char *dir, bool hit)
     assert(pcb_file_load(f, path, dir, error, sizeof(error)));
     assert(f->cache_hit == hit && !*f->warning);
     const pcb_board_t *b = f->board;
-    assert(b->pad_count == 5 && b->via_count == 1 && b->net_count == 2);
+    assert(b->pad_count == 5 && b->via_count == 0 && !b->vias && b->net_count == 2);
     assert(!strcmp(b->components[b->pads[2].component].reference, "D1"));
     assert(!strcmp(b->nets[b->pads[2].net], "LED_A") && b->pads[2].outline.count == 4);
     assert(b->pads[3].plated == 'Y' && b->pads[3].slot.items[1].x == 124);
     assert(b->pads[4].component == PCB_NONE && b->pads[4].net == PCB_NONE);
-    assert(b->vias[0].hole_radius == 0.6 && b->skipped_shapes == 1);
+    assert(b->skipped_shapes == 1);
     for (size_t i=0; i<b->graphic_count; ++i) {
         const pcb_graphic_t *g = b->graphics+i;
         if (!strcmp(g->id, "gge44")) assert(g->data.arc.radii.x == 4 && g->data.arc.sweep);
@@ -60,6 +60,17 @@ int main(void)
     load(&f, source, dir, false);
     char *first = cache_path(&f);
     uint64_t version = f.version;
+    pcb_file_close(&f);
+    /* An old header must trigger import even when this source still has the
+     * same version (and therefore the same progress snapshot paths). */
+    out = fopen(first, "r+b");
+    char magic[8];
+    assert(out && fread(magic, 1, sizeof(magic), out) == sizeof(magic));
+    assert(memcmp(magic, "PCBC0003", sizeof(magic)) == 0);
+    rewind(out);
+    assert(fwrite("PCBC0002", 1, 8, out) == 8 && fclose(out) == 0);
+    load(&f, source, dir, false);
+    assert(f.version == version);
     pcb_file_close(&f);
     load(&f, source, dir, true);
     pcb_file_close(&f);

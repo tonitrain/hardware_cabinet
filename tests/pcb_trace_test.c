@@ -92,11 +92,12 @@ static void fixture(void)
     pcb_board_t *b = pcb_open("tests/fixtures/navigation.json", error, sizeof(error));
     assert(b);
     pcb_trace_t *t = pcb_trace_build(b, 1);
-    assert(t && t->pads[1] && t->vias[0] && !t->pads[0] && !t->pads[2]);
+    assert(t && b->via_count == 0 && !t->vias);
+    assert(t->pads[1] && !t->pads[0] && !t->pads[2]);
     for (size_t i = 0; i < b->graphic_count; ++i) {
         const char *id = b->graphics[i].id;
-        if (!strcmp(id, "gge40") || !strcmp(id, "gge42")) assert(t->graphics[i]);
-        if (!strcmp(id, "gge50") || !strcmp(id, "gge43")) assert(!t->graphics[i]);
+        if (!strcmp(id, "gge40")) assert(t->graphics[i]);
+        if (!strcmp(id, "gge42") || !strcmp(id, "gge50") || !strcmp(id, "gge43")) assert(!t->graphics[i]);
     }
     pcb_trace_free(t);
     pcb_free(b);

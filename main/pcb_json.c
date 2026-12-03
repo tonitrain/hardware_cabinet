@@ -10,6 +10,8 @@
 
 typedef struct {
     FILE *file;
+    const unsigned char *memory;
+    size_t length;
     int current;
     size_t offset;
     char *error;
@@ -35,14 +37,15 @@ static bool fail(reader_t *r, const char *message)
 {
     if (r->error && r->error_size) {
         snprintf(r->error, r->error_size, "JSON byte %zu: %s", r->offset,
-                 ferror(r->file) ? "file read error" : message);
+                 r->file && ferror(r->file) ? "file read error" : message);
     }
     return false;
 }
 
 static void advance(reader_t *r)
 {
-    r->current = fgetc(r->file);
+    if (r->file) r->current = fgetc(r->file);
+    else r->current = r->offset < r->length ? r->memory[r->offset] : EOF;
     ++r->offset;
 }
 
@@ -181,23 +184,48 @@ static bool append_codepoint(reader_t *r, string_t *s, uint32_t value)
     return append(r, s, bytes, count);
 }
 
-static bool read_string(reader_t *r, string_t *s)
+static bool string_codepoint(reader_t *r, uint32_t *cp)
 {
-    if (!consume(r, '"', "expected string")) return false;
-    if (s) {
-        s->length = 0;
-        s->truncated = false;
-        if (!append(r, s, NULL, 0)) return false;
-    }
+    return r->current == '\\' ? escaped_codepoint(r, cp) : utf8_codepoint(r, cp);
+}
+
+static bool read_string_tail(reader_t *r, string_t *s)
+{
     while (r->current != '"') {
         uint32_t cp;
-        if (r->current == '\\') {
-            if (!escaped_codepoint(r, &cp)) return false;
-        } else if (!utf8_codepoint(r, &cp)) return false;
-        if (!append_codepoint(r, s, cp)) return false;
+        if (!string_codepoint(r, &cp) || !append_codepoint(r, s, cp)) return false;
     }
     advance(r);
     return true;
+}
+
+static bool start_string(reader_t *r, string_t *s)
+{
+    if (!consume(r, '"', "expected string")) return false;
+    if (!s) return true;
+    s->length = 0;
+    s->truncated = false;
+    return append(r, s, NULL, 0);
+}
+
+static bool read_string(reader_t *r, string_t *s)
+{
+    return start_string(r, s) && read_string_tail(r, s);
+}
+
+/* A top-level via never reaches the geometry decoder. Keep just enough
+ * decoded bytes to identify its type, including escaped JSON characters. */
+static bool read_shape_string(reader_t *r, string_t *record, bool *skip)
+{
+    if (!start_string(r, record)) return false;
+    const char prefix[] = "VIA~";
+    for (size_t i = 0; i < sizeof(prefix) - 1 && r->current != '"'; ++i) {
+        uint32_t cp;
+        if (!string_codepoint(r, &cp) || !append_codepoint(r, record, cp)) return false;
+        if (cp != (unsigned char)prefix[i]) return read_string_tail(r, record);
+    }
+    *skip = record->length >= 3;
+    return read_string_tail(r, *skip ? NULL : record);
 }
 
 static bool equals(const string_t *s, const char *literal)
@@ -292,7 +320,7 @@ static bool skip_value(reader_t *r)
     }
 }
 
-static bool read_records(reader_t *r, pcb_json_record_fn decode, const char *name)
+static bool read_records(reader_t *r, pcb_json_record_fn decode, bool shapes)
 {
     if (!consume(r, '[', "expected record array")) return false;
     whitespace(r);
@@ -303,10 +331,12 @@ static bool read_records(reader_t *r, pcb_json_record_fn decode, const char *nam
     string_t record = { .is_record = true };
     bool ok = false;
     for (size_t index = 1; ; ++index) {
-        if (!read_string(r, &record)) break;
-        if (decode && decode(record.data, index, r->ctx)) {
+        bool skip = false;
+        bool read = shapes ? read_shape_string(r, &record, &skip) : read_string(r, &record);
+        if (!read) break;
+        if (!skip && decode && decode(record.data, index, r->ctx)) {
             if (r->error && r->error_size && !r->error[0]) {
-                snprintf(r->error, r->error_size, "%s %zu rejected by decoder", name, index);
+                snprintf(r->error, r->error_size, "%s %zu rejected by decoder", shapes ? "shape" : "layer", index);
             }
             break;
         }
@@ -373,11 +403,11 @@ static bool read_object(reader_t *r, bool head)
             } else if (!head && equals(&key, "shape")) {
                 if (r->saw_shapes) return fail(r, "duplicate shape array");
                 r->saw_shapes = true;
-                if (!read_records(r, r->shape, "shape")) return false;
+                if (!read_records(r, r->shape, true)) return false;
             } else if (!head && equals(&key, "layers")) {
                 if (r->saw_layers) return fail(r, "duplicate layers array");
                 r->saw_layers = true;
-                if (!read_records(r, r->layer, "layer")) return false;
+                if (!read_records(r, r->layer, false)) return false;
             } else if (!skip_value(r)) return false;
 
             whitespace(r);
@@ -418,4 +448,74 @@ int pcb_json_read(FILE *file, pcb_json_record_fn shape, pcb_json_record_fn layer
         return -1;
     }
     return 0;
+}
+
+/* Views point into a decompressed metadata file. A caller can visit table
+ * columns before the rows even when their object keys occur in reverse order. */
+static reader_t from_view(pcb_json_span_t span)
+{
+    reader_t reader = {.memory = (const unsigned char *)span.data, .length = span.size};
+    advance(&reader);
+    whitespace(&reader);
+    return reader;
+}
+
+static bool value_span(reader_t *r, pcb_json_span_t *value)
+{
+    size_t first = r->offset - 1;
+    if (!skip_value(r)) return false;
+    *value = (pcb_json_span_t){(const char *)r->memory + first, r->offset - 1 - first};
+    whitespace(r);
+    return true;
+}
+
+bool pcb_json_members(pcb_json_span_t object, const char *const names[], pcb_json_span_t values[], size_t count)
+{
+    reader_t r = from_view(object);
+    if (!consume(&r, '{', "expected object")) return false;
+    whitespace(&r);
+    while (r.current != '}') {
+        char key_data[96];
+        string_t key = {.data = key_data, .capacity = sizeof(key_data)};
+        pcb_json_span_t value;
+        if (!read_key(&r, &key) || !value_span(&r, &value)) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!equals(&key, names[i])) continue;
+            if (values[i].data) return false;
+            values[i] = value;
+        }
+        if (r.current == '}') break;
+        if (!consume(&r, ',', "expected comma")) return false;
+        whitespace(&r);
+        if (r.current == '}') return false;
+    }
+    advance(&r);
+    whitespace(&r);
+    return r.current == EOF;
+}
+
+bool pcb_json_each(pcb_json_span_t array, bool (*visit)(pcb_json_span_t, void *), void *ctx)
+{
+    reader_t r = from_view(array);
+    if (!consume(&r, '[', "expected array")) return false;
+    whitespace(&r);
+    while (r.current != ']') {
+        pcb_json_span_t item;
+        if (!value_span(&r, &item) || !visit(item, ctx)) return false;
+        if (r.current == ']') break;
+        if (!consume(&r, ',', "expected comma")) return false;
+        whitespace(&r);
+        if (r.current == ']') return false;
+    }
+    advance(&r);
+    whitespace(&r);
+    return r.current == EOF;
+}
+
+bool pcb_json_text(pcb_json_span_t value, char *out, size_t size)
+{
+    reader_t r = from_view(value);
+    string_t text = {.data = out, .capacity = size};
+    return size && read_string(&r, &text) && !text.truncated && r.current == EOF &&
+           !memchr(out, 0, text.length);
 }

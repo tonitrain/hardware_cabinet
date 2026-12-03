@@ -14,9 +14,12 @@
 
 enum { NET_OFF, NET_WHOLE, NET_LOCAL };
 typedef enum { ADVANCE, SKIP, UNDO, NETWORK, FLIP, LAYER, FIT, FOCUS, ZOOM_IN,
-               ZOOM_OUT, FILES, BACK, CANCEL, ACTION_COUNT } action_t;
+               ZOOM_OUT, FILES, BACK, CANCEL, RESET_PROGRESS, RESET_BOARD,
+               RESET_CONFIRM, RESET_CANCEL, ACTION_COUNT } action_t;
 static struct {
     lv_obj_t *screen, *workspace, *picker, *list, *message, *title, *progress, *map, *detail;
+    lv_obj_t *reset_page, *reset_prompt, *reset_list;
+    size_t reset_component;
     lv_obj_t *buttons[ACTION_COUNT];
     const char *root, *initial, *state_dir;
     void (*back)(void);
@@ -28,6 +31,7 @@ static struct {
     lv_draw_buf_t *bitmap;
     int net_mode;
     bool copper[53];
+    bool pan_pending;
 } ui;
 
 static void color(lv_obj_t *o, uint32_t rgb)
@@ -106,7 +110,7 @@ static void refresh_trace(void)
 
 static void render_map(void);
 
-static void refresh(void)
+static void refresh(bool redraw)
 {
     pcb_board_t *b = ui.file.board;
     size_t pad = pcb_nav_current(ui.nav), total = pcb_nav_total(ui.nav);
@@ -118,9 +122,11 @@ static void refresh(void)
     enabled(ADVANCE, total && (!started || pad != PCB_NONE));
     enabled(SKIP, pad != PCB_NONE);
     enabled(UNDO, pcb_nav_can_undo(ui.nav));
+    enabled(RESET_PROGRESS, total > 0);
     enabled(FOCUS, pad != PCB_NONE);
-    enabled(NETWORK, pad != PCB_NONE);
-    caption(NETWORK, ui.net_mode == NET_OFF ? "Net: off" : ui.net_mode == NET_WHOLE ? "Net: whole" : "Net: local");
+    enabled(NETWORK, pad != PCB_NONE && b->pads[pad].net != PCB_NONE);
+    caption(NETWORK, ui.net_mode == NET_OFF ? "Net: off" :
+                     ui.file.gerber ? "Net: pads" : ui.net_mode == NET_WHOLE ? "Net: whole" : "Net: local");
     caption(FLIP, ui.view.bottom ? "Side: back" : "Side: front");
     snprintf(text, sizeof(text), "Layer: %s", ui.view.layer == 1 ? "top" : "bottom");
     if (ui.view.layer > 2) snprintf(text, sizeof(text), "Layer: inner %d", ui.view.layer-20);
@@ -144,13 +150,17 @@ static void refresh(void)
                  b->component_count, b->pad_count, b->net_count);
     }
     lv_label_set_text(ui.detail, text);
-    render_map();
+    lv_obj_update_layout(ui.screen);
+    if (redraw || ui.pan_pending || !ui.bitmap ||
+        (int)ui.bitmap->header.w != lv_obj_get_width(ui.map) ||
+        (int)ui.bitmap->header.h != lv_obj_get_height(ui.map)) render_map();
 }
 
 typedef struct {
     lv_layer_t layer;
     uint8_t *pixels;
     int width, height, stride;
+    int *left, *right;
 } draw_ctx_t;
 
 /* Rasterize a rounded stroke a scanline at a time. A real board can have
@@ -164,8 +174,19 @@ static void paint_line(void *arg, int x1, int y1, int x2, int y2, int width, uin
     int radius = width/2, spans[33];
     if (radius > 32) radius = 32;
     for (int i = 0; i <= radius; ++i)
-        spans[i] = (int)sqrt((double)(radius*radius-i*i));
+        spans[i] = (int)sqrtf((float)(radius*radius-i*i));
     uint16_t color = lv_color_to_u16(lv_color_hex(rgb));
+    bool merge_rows = radius > 1 && d->left;
+    int first = (y1 < y2 ? y1 : y2) - radius;
+    int last = (y1 > y2 ? y1 : y2) + radius;
+    if (first < 0) first = 0;
+    if (last >= d->height) last = d->height - 1;
+    if (merge_rows) {
+        for (int y = first; y <= last; ++y) {
+            d->left[y] = d->width;
+            d->right[y] = -1;
+        }
+    }
     for (;;) {
         for (int row = -radius; row <= radius; ++row) {
             int y = y1 + row;
@@ -174,13 +195,24 @@ static void paint_line(void *arg, int x1, int y1, int x2, int y2, int width, uin
             int left = x1-half, right = x1+half;
             if (left < 0) left = 0;
             if (right >= d->width) right = d->width-1;
-            uint16_t *pixels = (uint16_t *)(d->pixels + y*d->stride);
-            for (int x = left; x <= right; ++x) pixels[x] = color;
+            if (merge_rows) {
+                if (left < d->left[y]) d->left[y] = left;
+                if (right > d->right[y]) d->right[y] = right;
+            } else {
+                uint16_t *pixels = (uint16_t *)(d->pixels + y*d->stride);
+                for (int x = left; x <= right; ++x) pixels[x] = color;
+            }
         }
         if (x1 == x2 && y1 == y2) break;
         int twice = 2*error;
         if (twice >= dy) { error += dy; x1 += sx; }
         if (twice <= dx) { error += dx; y1 += sy; }
+    }
+    if (merge_rows) {
+        for (int y = first; y <= last; ++y) {
+            uint16_t *pixels = (uint16_t *)(d->pixels + y*d->stride);
+            for (int x = d->left[y]; x <= d->right[y]; ++x) pixels[x] = color;
+        }
     }
 }
 
@@ -199,6 +231,7 @@ static void paint_text(void *arg, int x, int y, const char *value, uint32_t rgb)
 static void render_map(void)
 {
     if (!ui.scene) return;
+    ui.pan_pending = false;
     lv_obj_update_layout(ui.screen);
     int w = lv_obj_get_width(ui.map), h = lv_obj_get_height(ui.map);
     if (w <= 0 || h <= 0) return;
@@ -210,8 +243,20 @@ static void render_map(void)
         ui.bitmap = buf;
     }
     ui.view.width = w; ui.view.height = h;
-    lv_canvas_fill_bg(ui.map, lv_color_hex(PCB_COLOR_BOARD), LV_OPA_COVER);
     draw_ctx_t ctx = {.pixels=ui.bitmap->data, .stride=ui.bitmap->header.stride, .width=w, .height=h};
+    int *rows = malloc(2 * h * sizeof(*rows));
+    if (rows) { ctx.left = rows; ctx.right = rows + h; }
+#if LV_USE_PPA
+    lv_canvas_init_layer(ui.map, &ctx.layer);
+    lv_draw_rect_dsc_t background;
+    lv_draw_rect_dsc_init(&background);
+    background.bg_color = lv_color_hex(PCB_COLOR_BOARD);
+    const lv_area_t area = {0, 0, w - 1, h - 1};
+    lv_draw_rect(&ctx.layer, &background, &area);
+    lv_canvas_finish_layer(ui.map, &ctx.layer);
+#else
+    lv_canvas_fill_bg(ui.map, lv_color_hex(PCB_COLOR_BOARD), LV_OPA_COVER);
+#endif
     lv_canvas_init_layer(ui.map, &ctx.layer);
     pcb_painter_t painter = { &ctx, paint_line, paint_text };
     pcb_trace_t *t = ui.trace;
@@ -219,6 +264,7 @@ static void render_map(void)
     pcb_view_draw(ui.scene, &ui.view, pcb_nav_current(ui.nav), highlight,
                   t ? t->pads : NULL, t ? t->vias : NULL, t ? t->graphics : NULL, &painter);
     lv_canvas_finish_layer(ui.map, &ctx.layer);
+    free(rows);
     lv_obj_invalidate(ui.map);
 }
 
@@ -231,7 +277,14 @@ static void drag(lv_event_t *e)
     if (!delta.x && !delta.y) return;
     pcb_view_pan(&ui.view, delta.x, delta.y);
     (void)e;
-    render_map();
+    ui.pan_pending = true;
+    lv_obj_invalidate(ui.map);
+}
+
+static void prepare_frame(lv_event_t *e)
+{
+    (void)e;
+    if (ui.pan_pending && !lv_obj_has_flag(ui.workspace, LV_OBJ_FLAG_HIDDEN)) render_map();
 }
 
 static char *join(const char *dir, const char *name)
@@ -248,6 +301,7 @@ static void load_board(const char *name)
     char *path = join(ui.root, name);
     if (!path) { lv_label_set_text(ui.message, "Out of memory"); return; }
     pcb_file_t file;
+    uint32_t load_started = lv_tick_get();
     if (!pcb_file_load(&file, path, ui.state_dir, error, sizeof(error))) {
         printf("PCB open failed (%s)\n", error);
         lv_label_set_text(ui.message, error); free(path); return;
@@ -263,9 +317,9 @@ static void load_board(const char *name)
     pcb_trace_free(ui.trace); ui.trace = NULL;
     pcb_scene_free(ui.scene); pcb_nav_free(ui.nav); pcb_file_close(&ui.file); free(path);
     ui.file = file; ui.nav = nav; ui.scene = scene; ui.net_mode = NET_OFF;
-    printf("PCB %s (%s): %zu components, %zu pads, %zu nets\n", name,
-           file.cache_hit ? "cached" : "parsed", file.board->component_count,
-           file.board->pad_count, file.board->net_count);
+    printf("PCB %s (%s, %lu ms to prepare): %zu components, %zu pads, %zu nets, %zu vias, %zu graphics\n", name,
+           file.cache_hit ? "cached" : "parsed", (unsigned long)lv_tick_elaps(load_started), file.board->component_count,
+           file.board->pad_count, file.board->net_count, file.board->via_count, file.board->graphic_count);
     memset(ui.copper, 0, sizeof(ui.copper));
     ui.copper[1] = ui.copper[2] = true;
     for (size_t i = 0; i < file.board->graphic_count; ++i) {
@@ -279,7 +333,7 @@ static void load_board(const char *name)
     lv_obj_add_flag(ui.picker, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(ui.workspace, LV_OBJ_FLAG_HIDDEN);
     lv_label_set_text(ui.title, name);
-    layout_view(); focus(); refresh();
+    layout_view(); focus(); refresh(true);
     if (*file.warning || *error) lv_label_set_text(ui.detail, *error ? error : file.warning);
 }
 
@@ -300,6 +354,7 @@ static void file_button(const char *name)
 
 static bool list_files(void)
 {
+    lv_obj_add_flag(ui.reset_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui.workspace, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(ui.picker, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clean(ui.list);
@@ -323,7 +378,8 @@ static bool list_files(void)
     while ((ent = readdir(dir))) {
         const char *s = ent->d_name, *ext = strrchr(s, '.');
         printf("SD entry: %s%s\n", s, ent->d_type == DT_DIR ? "/" : "");
-        if (s[0] == '.' || !ext || strcasecmp(ext, ".json") || !strcmp(s, ui.initial)) continue;
+        if (s[0] == '.' || !ext || (strcasecmp(ext, ".json") && strcasecmp(ext, ".zip")) ||
+            !strcmp(s, ui.initial)) continue;
         char *path = join(ui.root, s);
         struct stat st;
         if (path && stat(path, &st) == 0 && S_ISREG(st.st_mode)) { file_button(s); ++count; }
@@ -331,7 +387,7 @@ static bool list_files(void)
     }
     closedir(dir);
     if (!count) lv_label_set_text(ui.message,
-        "No PCB JSON files found. Copy an EasyEDA Standard PCB source (.json) to the SD card root.");
+        "Copy an EasyEDA PCB JSON or a Gerber ZIP to the SD card root.");
     return has_default;
 }
 
@@ -342,12 +398,90 @@ void pcb_ui_files(void)
 
 void pcb_ui_open_default(void)
 {
-    if (list_files()) load_board(ui.initial);
+    if (list_files()) {
+        load_board(ui.initial);
+    } else if (*ui.initial && lv_obj_get_child_count(ui.list) == 1) {
+        lv_obj_t *only = lv_obj_get_child(ui.list, 0);
+        const char *name = lv_label_get_text(lv_obj_get_child(only, 0));
+        const char *ext = strrchr(name, '.');
+        if (ext && !strcasecmp(ext, ".zip")) load_board(name);
+    }
+}
+
+static const char *component_name(size_t index)
+{
+    const pcb_component_t *part = &ui.file.board->components[index];
+    return *part->reference ? part->reference : part->id;
+}
+
+static void confirm_reset(size_t component)
+{
+    ui.reset_component = component;
+    lv_obj_add_flag(ui.reset_list, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui.buttons[RESET_BOARD], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(ui.buttons[RESET_CONFIRM], LV_OBJ_FLAG_HIDDEN);
+    if (component == PCB_NONE) {
+        lv_label_set_text_fmt(ui.reset_prompt, "Reset all %zu pads on this board and return to the start?",
+                              pcb_nav_total(ui.nav));
+        caption(RESET_CONFIRM, "Reset board");
+    } else {
+        lv_label_set_text_fmt(ui.reset_prompt, "Mark all pads on %s as unfinished and resume at its first pin?",
+                              component_name(component));
+        caption(RESET_CONFIRM, "Mark unfinished");
+    }
+}
+
+static void select_reset_component(lv_event_t *e)
+{
+    confirm_reset((size_t)(uintptr_t)lv_event_get_user_data(e));
+}
+
+static void open_reset_menu(void)
+{
+    lv_obj_clean(ui.reset_list);
+    lv_obj_remove_flag(ui.reset_list, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(ui.buttons[RESET_BOARD], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui.buttons[RESET_CONFIRM], LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(ui.reset_prompt, "Reset progress for a component or the entire board");
+    const pcb_board_t *b = ui.file.board;
+    size_t total = pcb_nav_total(ui.nav), pos = 0;
+    while (pos < total) {
+        size_t pad = pcb_nav_pad_at(ui.nav, pos);
+        size_t owner = b->pads[pad].component;
+        if (owner == PCB_NONE) break; /* Free pads follow components in navigation order. */
+        size_t first = pos, done = 0;
+        do {
+            done += pcb_nav_is_done(ui.nav, pad);
+            pad = pcb_nav_pad_at(ui.nav, ++pos);
+        } while (pad != PCB_NONE && b->pads[pad].component == owner);
+        lv_obj_t *row = lv_button_create(ui.reset_list);
+        lv_obj_set_size(row, lv_pct(100), 44);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        color(row, 0x263a44);
+        lv_obj_t *name = label(row, component_name(owner), 0xf0f5f7);
+        lv_obj_set_flex_grow(name, 1);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+        lv_obj_t *status = label(row, "", 0xb6ccca);
+        lv_label_set_text_fmt(status, "%zu / %zu done", done, pos - first);
+        lv_obj_add_event_cb(row, select_reset_component, LV_EVENT_CLICKED, (void *)(uintptr_t)owner);
+    }
+    lv_obj_add_flag(ui.workspace, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(ui.reset_page, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_scroll_to_y(ui.reset_list, 0, LV_ANIM_OFF);
+}
+
+static void close_reset_menu(void)
+{
+    lv_obj_add_flag(ui.reset_page, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(ui.workspace, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clean(ui.reset_list);
 }
 
 static void on_action(lv_event_t *e)
 {
     action_t a = (action_t)(uintptr_t)lv_event_get_user_data(e);
+    bool redraw = true;
     if (a == BACK) { if (ui.back) ui.back(); return; }
     if (a == FILES) { pcb_ui_files(); return; }
     if (!ui.scene) return;
@@ -357,16 +491,43 @@ static void on_action(lv_event_t *e)
         return;
     }
     switch (a) {
+    case RESET_PROGRESS: open_reset_menu(); return;
+    case RESET_BOARD: confirm_reset(PCB_NONE); return;
+    case RESET_CANCEL: close_reset_menu(); return;
+    case RESET_CONFIRM: {
+        char error[160];
+        if (!pcb_nav_reset(ui.nav, ui.reset_component, error, sizeof(error))) {
+            const char *target = ui.reset_component == PCB_NONE ? "Entire board" : component_name(ui.reset_component);
+            lv_label_set_text_fmt(ui.reset_prompt, "%s: %s. Retry or cancel.", target, error);
+            return;
+        }
+        close_reset_menu();
+        if (ui.reset_component == PCB_NONE) {
+            ui.net_mode = NET_OFF;
+            layout_view();
+        } else focus();
+        refresh_trace();
+        break;
+    }
     case ADVANCE: case SKIP: case UNDO: {
         pcb_nav_action_t action = a == SKIP ? PCB_NAV_SKIP : a == UNDO ? PCB_NAV_UNDO :
                                   pcb_nav_started(ui.nav) ? PCB_NAV_DONE : PCB_NAV_START;
         char error[160];
+        size_t previous = pcb_nav_current(ui.nav);
         if (!pcb_nav_apply(ui.nav, action, error, sizeof(error))) { lv_label_set_text(ui.detail, error); return; }
-        if (pcb_nav_current(ui.nav) == PCB_NONE) layout_view(); else focus();
+        size_t current = pcb_nav_current(ui.nav);
+        const pcb_pad_t *pads = ui.file.board->pads;
+        if (current == PCB_NONE) layout_view();
+        else if (previous == PCB_NONE || pads[current].component == PCB_NONE ||
+                 pads[current].component != pads[previous].component) focus();
+        else if (ui.net_mode == NET_OFF) redraw = false;
         refresh_trace();
         break;
     }
-    case NETWORK: ui.net_mode = (ui.net_mode+1)%3; refresh_trace(); break;
+    case NETWORK:
+        ui.net_mode = (ui.net_mode + 1) % (ui.file.gerber ? 2 : 3);
+        refresh_trace();
+        break;
     case FLIP: ui.view.bottom = !ui.view.bottom; ui.view.layer = ui.view.bottom ? PCB_BOTTOM : PCB_TOP; break;
     case LAYER:
         do { ui.view.layer = ui.view.layer % 52 + 1; } while (!ui.copper[ui.view.layer]);
@@ -381,7 +542,7 @@ static void on_action(lv_event_t *e)
     case ZOOM_OUT: pcb_view_zoom(&ui.view, 1/1.5); break;
     default: return;
     }
-    refresh();
+    refresh(redraw);
 }
 
 bool pcb_ui_create(lv_obj_t *screen, const char *root, const char *initial,
@@ -389,6 +550,7 @@ bool pcb_ui_create(lv_obj_t *screen, const char *root, const char *initial,
 {
     if (ui.screen) return false;
     ui.screen = screen; ui.root = root; ui.initial = initial; ui.state_dir = state_dir; ui.back = back;
+    lv_display_add_event_cb(lv_obj_get_display(screen), prepare_frame, LV_EVENT_REFR_START, NULL);
     color(screen, 0x101b21);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
     ui.workspace = lv_obj_create(screen);
@@ -424,6 +586,27 @@ bool pcb_ui_create(lv_obj_t *screen, const char *root, const char *initial,
     panel(actions, LV_FLEX_FLOW_ROW_WRAP, 5);
     button(actions, ADVANCE, "Start soldering", true); button(actions, SKIP, "Skip", false);
     button(actions, UNDO, "Undo", false);
+    button(actions, RESET_PROGRESS, "Reset progress", false);
+
+    ui.reset_page = lv_obj_create(screen);
+    panel(ui.reset_page, LV_FLEX_FLOW_COLUMN, 10);
+    color(ui.reset_page, 0x101b21);
+    lv_obj_set_height(ui.reset_page, lv_pct(100));
+    lv_obj_set_style_pad_all(ui.reset_page, 16, 0);
+    ui.reset_prompt = label(ui.reset_page, "", 0xebf3f4);
+    lv_obj_set_width(ui.reset_prompt, lv_pct(100));
+    lv_label_set_long_mode(ui.reset_prompt, LV_LABEL_LONG_WRAP);
+    ui.reset_list = lv_obj_create(ui.reset_page);
+    panel(ui.reset_list, LV_FLEX_FLOW_COLUMN, 5);
+    lv_obj_add_flag(ui.reset_list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(ui.reset_list, LV_DIR_VER);
+    lv_obj_set_flex_grow(ui.reset_list, 1);
+    lv_obj_t *reset_actions = lv_obj_create(ui.reset_page);
+    panel(reset_actions, LV_FLEX_FLOW_ROW, 8);
+    button(reset_actions, RESET_BOARD, "Entire board", false);
+    button(reset_actions, RESET_CONFIRM, "Mark unfinished", true);
+    button(reset_actions, RESET_CANCEL, "Cancel", false);
+    lv_obj_add_flag(ui.reset_page, LV_OBJ_FLAG_HIDDEN);
 
     ui.picker = lv_obj_create(screen);
     panel(ui.picker, LV_FLEX_FLOW_COLUMN, 10);

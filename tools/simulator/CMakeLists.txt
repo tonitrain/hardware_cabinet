@@ -6,6 +6,7 @@ if(NOT EXISTS "${LVGL_DIR}/lvgl.h")
     message(FATAL_ERROR "Set -DLVGL_DIR=/path/to/lvgl-9.2.2")
 endif()
 find_package(SDL2 CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 set(LV_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h")
 set(LV_CONF_BUILD_DISABLE_EXAMPLES ON)
 set(LV_CONF_BUILD_DISABLE_DEMOS ON)
@@ -15,9 +16,10 @@ target_link_libraries(lvgl PUBLIC SDL2::SDL2)
 set(core "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
 add_library(cabinet_ui STATIC
     ${core}/pcb.c ${core}/pcb_json.c ${core}/pcb_store.c
+    ${core}/pcb_zip.c ${core}/pcb_gerber.c ${core}/pcb_probe.c ${core}/pcb_placement.c
     ${core}/pcb_nav.c ${core}/pcb_view.c ${core}/pcb_trace.c ${core}/pcb_ui.c)
 target_include_directories(cabinet_ui PUBLIC "${core}")
-target_link_libraries(cabinet_ui PUBLIC lvgl m)
+target_link_libraries(cabinet_ui PUBLIC lvgl m ZLIB::ZLIB)
 add_executable(cabinet_sim simulator.c)
 target_link_libraries(cabinet_sim PRIVATE cabinet_ui)
 

@@ -3,7 +3,8 @@
 
 #include "pcb.h"
 
-/* One byte per board object. Only the continuous copper reachable from the
+/* One byte per board object. The via mask is NULL on via-free boards.
+ * Only the continuous copper reachable from the
  * selected pad is marked. uncertain counts omitted same-net objects whose
  * geometry or plating could not be resolved (plus partially reached pours).
  * A pour graphic is marked only when every filled island was reached. */

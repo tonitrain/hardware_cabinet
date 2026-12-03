@@ -14,6 +14,7 @@ typedef struct {
 } position_t;
 
 struct pcb_nav {
+    const pcb_board_t *board;
     uint32_t *order;        /* queue position -> original pad index */
     uint8_t *done;          /* indexed by original pad index */
     size_t count, completed;
@@ -244,6 +245,7 @@ pcb_nav_t *pcb_nav_open(const pcb_board_t *board, uint64_t fingerprint, const ch
     }
     pcb_nav_t *nav = calloc(1, sizeof(*nav));
     if (!nav || !make_queue(nav, board)) goto no_memory;
+    nav->board = board;
     nav->count = board->pad_count;
     nav->fingerprint = fingerprint;
     nav->current_slot = 1;
@@ -292,6 +294,10 @@ size_t pcb_nav_current(const pcb_nav_t *nav)
 }
 
 size_t pcb_nav_total(const pcb_nav_t *nav) { return nav->count; }
+size_t pcb_nav_pad_at(const pcb_nav_t *nav, size_t position)
+{
+    return position < nav->count ? nav->order[position] : PCB_NONE;
+}
 size_t pcb_nav_completed(const pcb_nav_t *nav) { return nav->completed; }
 bool pcb_nav_started(const pcb_nav_t *nav) { return nav->pos.started != 0; }
 bool pcb_nav_can_undo(const pcb_nav_t *nav) { return nav->pos.undo != 0; }
@@ -308,6 +314,48 @@ static uint32_t next_pending(const pcb_nav_t *nav)
         if (++cursor == nav->count) cursor = 0;
     } while (nav->done[nav->order[cursor]]);
     return (uint32_t)cursor;
+}
+
+bool pcb_nav_reset(pcb_nav_t *nav, size_t component, char *error, size_t size)
+{
+    message(error, size, "");
+    size_t first = 0, end = nav->count;
+    position_t pos = {NO_CURSOR, NO_CURSOR, 0, 0};
+    if (component != PCB_NONE) {
+        /* The navigation queue keeps all pins of a component together. */
+        const pcb_pad_t *pads = nav->board->pads;
+        while (first < nav->count && pads[nav->order[first]].component != component) ++first;
+        if (first == nav->count) {
+            message(error, size, "Component has no solderable pads");
+            return false;
+        }
+        end = first + 1;
+        while (end < nav->count && pads[nav->order[end]].component == component) ++end;
+        pos.cursor = (uint32_t)first;
+        pos.started = 1;
+    }
+
+    /* Stage all changed bits so a failed snapshot preserves both progress and Undo. */
+    pcb_nav_t next = *nav;
+    next.pos = pos;
+    next.done = nav->count ? malloc(nav->count) : NULL;
+    if (nav->count && !next.done) {
+        message(error, size, "Not enough memory to reset PCB progress");
+        return false;
+    }
+    if (nav->count) memcpy(next.done, nav->done, nav->count);
+    for (size_t i = first; i < end; ++i) {
+        size_t pad = nav->order[i];
+        next.completed -= next.done[pad];
+        next.done[pad] = 0;
+    }
+    if (!save(&next, error, size)) {
+        free(next.done);
+        return false;
+    }
+    free(nav->done);
+    *nav = next;
+    return true;
 }
 
 bool pcb_nav_apply(pcb_nav_t *nav, pcb_nav_action_t action, char *error, size_t size)

@@ -25,7 +25,7 @@ typedef struct {
 
 typedef struct {
     storage_t *store;
-    size_t layers_cap, components_cap, pads_cap, vias_cap, graphics_cap, nets_cap;
+    size_t layers_cap, components_cap, pads_cap, graphics_cap, nets_cap;
     size_t *net_slots, slot_count;
     char *error;
     size_t error_size;
@@ -288,20 +288,6 @@ static void read_pad(decoder_t *d, char **v, size_t owner)
     p->plated = v[15][0];
 }
 
-static void read_via(decoder_t *d, char **v, size_t owner)
-{
-    pcb_board_t *b = &d->store->board;
-    b->vias = append_item(d, b->vias, &b->via_count, &d->vias_cap, sizeof(*b->vias));
-    if (d->problem) return;
-    pcb_via_t *via = &b->vias[b->via_count - 1];
-    via->id = required(d, v[6], "missing via ID");
-    via->component = owner;
-    via->center = xy(d, v + 1);
-    via->diameter = number(d, v[3]);
-    via->net = net_index(d, v[4]);
-    via->hole_radius = number(d, v[5]);
-}
-
 static void read_graphic(decoder_t *d, char **v, size_t owner, pcb_graphic_kind_t kind)
 {
     pcb_board_t *b = &d->store->board;
@@ -396,7 +382,6 @@ static void read_primitive(decoder_t *d, char **v, size_t owner)
         { "SOLIDREGION", PCB_SOLIDREGION }, { "COPPERAREA", PCB_COPPERAREA }
     };
     if (!strcmp(v[0], "PAD")) read_pad(d, v, owner);
-    else if (!strcmp(v[0], "VIA")) read_via(d, v, owner);
     else {
         for (size_t i = 0; i < sizeof(graphics) / sizeof(graphics[0]); ++i) {
             if (!strcmp(v[0], graphics[i].name)) {
@@ -453,8 +438,10 @@ static int read_shape(char *record, size_t index, void *ctx)
         size_t owner = read_component(d, f.v);
         while (child && !d->problem) {
             char *next = next_child(child);
-            f = split_fields(child);
-            read_primitive(d, f.v, owner);
+            if (strncmp(child, "VIA~", 4) && strcmp(child, "VIA")) {
+                f = split_fields(child);
+                read_primitive(d, f.v, owner);
+            }
             child = next;
         }
     } else {

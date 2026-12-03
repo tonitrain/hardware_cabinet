@@ -19,7 +19,8 @@ static void navigation_fixture(void)
     pcb_board_t *board = pcb_open("tests/fixtures/navigation.json", error, sizeof(error));
     if (!board) fprintf(stderr, "navigation fixture: %s\n", error);
     assert(board);
-    assert(board->component_count == 2 && board->pad_count == 5 && board->via_count == 1);
+    assert(board->component_count == 2 && board->pad_count == 5);
+    assert(board->via_count == 0 && board->vias == NULL);
     assert(board->net_count == 2 && board->skipped_shapes == 1);
     assert(board->layer_count == 7);
     assert(board->layers[6].id == 21 && strcmp(board->layers[6].name, "Inner1") == 0);
@@ -50,11 +51,8 @@ static void navigation_fixture(void)
     assert(track->kind == PCB_TRACK && track->layer == PCB_TOP && track->net == p[1].net);
     assert(track->data.track.points.count == 3 && track->data.track.width == 0.6);
     assert(track->data.track.points.items[1].x == 105 && track->data.track.points.items[1].y == 83);
-    const pcb_via_t *via = &board->vias[0];
-    assert(via->component == PCB_NONE && via->net == track->net && via->diameter == 2.6);
-    assert(via->center.x == 108 && via->center.y == 86 && via->hole_radius == 0.6);
-    assert(inner->layer == 21 && inner->net == via->net);
-    assert(inner->data.track.points.items[0].x == via->center.x);
+    assert(inner->layer == 21 && inner->net == track->net);
+    assert(inner->data.track.points.items[0].x == 108 && inner->data.track.points.items[0].y == 86);
     const pcb_graphic_t *arc = graphic(board, "gge44");
     assert(arc->kind == PCB_ARC && arc->layer == PCB_OUTLINE && arc->net == PCB_NONE);
     assert(strcmp(arc->data.arc.path, "M96 92A4 4 0 0 1 92 88") == 0);
@@ -63,7 +61,7 @@ static void navigation_fixture(void)
     assert(arc->data.arc.radii.x == 4 && arc->data.arc.radii.y == 4);
     assert(arc->data.arc.axis_rotation == 0 && !arc->data.arc.large_arc && arc->data.arc.sweep);
     const pcb_graphic_t *copper = graphic(board, "gge50"), *empty = graphic(board, "gge51");
-    assert(copper->kind == PCB_COPPERAREA && copper->layer == PCB_BOTTOM && copper->net == via->net);
+    assert(copper->kind == PCB_COPPERAREA && copper->layer == PCB_BOTTOM && copper->net == track->net);
     assert(strcmp(copper->data.region.fill_contours,
                   "[[\"M111 75L127 75 127 87 111 87Z\",\"M112 76L112 77 113 77 113 76Z\"]]") == 0);
     assert(empty->net == p[0].net && strcmp(empty->data.region.fill_contours, "[]") == 0);
@@ -88,17 +86,16 @@ static void document_formats(void)
     const char *old = "{\"head\":\"3~1.11.3~\",\"shape\":[\"VIA~2~4~1~0~0.3~oldVia\"]}";
     pcb_board_t *board = parse_text(old, error, sizeof(error));
     if (!board) fprintf(stderr, "legacy fixture: %s\n", error);
-    assert(board && board->net_count == 1 && board->via_count == 1);
-    assert(board->vias[0].net == 0 && strcmp(board->nets[0], "0") == 0);
+    assert(board && board->net_count == 0 && board->via_count == 0 && board->vias == NULL);
     pcb_free(board);
 
     const char *escaped =
         "\xef\xbb\xbf{\"metadata\":[{\"nested\":[null,false,true,1.5e2]}],"
-        "\"shape\":[\"VIA~0~0~1~\\u7535\\u6e90~0.2~one\","
-        "\"VIA~4~0~1~电源~0.2~two\"],\"head\":{\"docType\":3}}";
+        "\"shape\":[\"TRACK~1~1~\\u7535\\u6e90~0 0 1 1~one\","
+        "\"TRACK~1~1~电源~1 1 2 2~two\"],\"head\":{\"docType\":3}}";
     board = parse_text(escaped, error, sizeof(error));
-    assert(board && board->via_count == 2 && board->net_count == 1);
-    assert(strcmp(board->nets[0], "电源") == 0 && board->vias[0].net == board->vias[1].net);
+    assert(board && board->graphic_count == 2 && board->net_count == 1);
+    assert(strcmp(board->nets[0], "电源") == 0 && board->graphics[0].net == board->graphics[1].net);
     pcb_free(board);
 
     const char *invalid[] = {
@@ -109,7 +106,7 @@ static void document_formats(void)
         "{\"head\":{\"docType\":3},\"shape\":[\"TRACK~1~1~A~1 2 3~bad\"]}",
         "{\"head\":{\"docType\":3},\"shape\":[\"PAD~RECT~1~2~3~4~1~A~1~0~~0\"]}",
         "{\"head\":{\"docType\":3},\"shape\":[\"VIA~2~4~1~0~0.3~ok\",\"truncated",
-        "{\"head\":{\"docType\":3},\"shape\":[\"VIA~nan~4~1~A~0.3~bad\"]}",
+        "{\"head\":{\"docType\":3},\"shape\":[\"TRACK~nan~1~A~0 0 1 1~bad\"]}",
         "{\"head\":{\"docType\":3},\"shape\":[],\"layers\":[7]}",
         "{\"head\":{\"docType\":3},\"shape\":[\"VIA~2~4~1~\\udc00~0.3~bad\"]}",
         "{\"head\":{\"docType\":3},\"shape\":[]} trailing"
@@ -122,10 +119,33 @@ static void document_formats(void)
     }
 }
 
+static void ignored_vias(void)
+{
+    char error[160];
+    FILE *stream = tmpfile();
+    assert(stream);
+    /* More than the 2 MiB shape buffer limit. The via payload must be streamed past. */
+    assert(fputs("{\"head\":{\"docType\":3},\"shape\":[\"\\u0056IA\\u007e", stream) >= 0);
+    char block[4096];
+    memset(block, 'x', sizeof(block));
+    for (size_t i = 0; i < 513; ++i) assert(fwrite(block, 1, sizeof(block), stream) == sizeof(block));
+    assert(fputs("\",\"VIA\",\"VIAL~unrecognized\",\"LIB~0~0~pkg~0~~owner~1"
+                 "#@$VIA~invalid~numbers~onlyViaNet#@$PAD~RECT~2~3~1~1~1~GND~1~0~~0~pad\"]}", stream) >= 0);
+    rewind(stream);
+    pcb_board_t *board = pcb_read(stream, error, sizeof(error));
+    fclose(stream);
+    if (!board) fprintf(stderr, "via filtering: %s\n", error);
+    assert(board && !board->vias && board->via_count == 0 && board->skipped_shapes == 1);
+    assert(board->component_count == 1 && board->pad_count == 1 && board->pads[0].component == 0);
+    assert(board->net_count == 1 && !strcmp(board->nets[0], "GND"));
+    pcb_free(board);
+}
+
 int main(void)
 {
     navigation_fixture();
     document_formats();
+    ignored_vias();
     puts("PCB parser tests passed.");
     return 0;
 }

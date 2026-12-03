@@ -7,6 +7,7 @@ typedef struct {
     pcb_board_t *board;
     uint64_t version;
     char *base;       /* FAT-compatible snapshot base for this source version */
+    bool gerber;
     bool cache_hit;
     char warning[160];
 } pcb_file_t;

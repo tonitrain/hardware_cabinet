@@ -540,9 +540,9 @@ pcb_trace_t *pcb_trace_build(const pcb_board_t *b, size_t pad_index)
     pcb_trace_t *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->pads = calloc(b->pad_count, 1);
-    t->vias = calloc(b->via_count ? b->via_count : 1, 1);
+    if (b->via_count) t->vias = calloc(b->via_count, 1);
     t->graphics = calloc(b->graphic_count ? b->graphic_count : 1, 1);
-    if (!t->pads || !t->vias || !t->graphics) {
+    if (!t->pads || (b->via_count && !t->vias) || !t->graphics) {
         pcb_trace_free(t);
         return NULL;
     }

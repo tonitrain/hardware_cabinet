@@ -12,7 +12,7 @@
 #define COLOR_TRACK 0x49736eu
 #define COLOR_PAD 0xd3aa79u
 #define COLOR_REGION 0x365953u
-#define COLOR_VIA 0x91a7a0u
+#define COLOR_PAD_HOLE 0x91a7a0u
 
 typedef struct { pcb_point_t a, b; } edge_t;
 typedef struct { double left, top, right, bottom; } box_t;
@@ -26,6 +26,7 @@ struct pcb_scene {
     edge_t *edges;
     size_t count, capacity;
     path_t *pads, *graphics;
+    box_t *footprints;
     box_t bounds;
     bool failed;
 };
@@ -49,11 +50,6 @@ static void merge(box_t *a, box_t b)
         include(a, (pcb_point_t){ b.left, b.top });
         include(a, (pcb_point_t){ b.right, b.bottom });
     }
-}
-
-static box_t around(pcb_point_t point, double r)
-{
-    return (box_t){ point.x - r, point.y - r, point.x + r, point.y + r };
 }
 
 static void add_edge(pcb_scene_t *s, pcb_point_t a, pcb_point_t b)
@@ -293,6 +289,17 @@ static path_t finish(const pcb_scene_t *s, size_t first)
     return path;
 }
 
+static double graphic_stroke(const pcb_graphic_t *g)
+{
+    switch (g->kind) {
+    case PCB_TRACK: return g->data.track.width;
+    case PCB_ARC: return g->data.arc.width;
+    case PCB_CIRCLE: return g->data.circle.width;
+    case PCB_RECT: return g->data.rect.stroke;
+    default: return 0;
+    }
+}
+
 pcb_scene_t *pcb_scene_create(const pcb_board_t *board)
 {
     if (!board) return NULL;
@@ -301,7 +308,10 @@ pcb_scene_t *pcb_scene_create(const pcb_board_t *board)
     s->board = board;
     s->pads = calloc(board->pad_count, sizeof(*s->pads));
     s->graphics = calloc(board->graphic_count, sizeof(*s->graphics));
-    if ((!s->pads && board->pad_count) || (!s->graphics && board->graphic_count)) goto failed;
+    s->footprints = calloc(board->component_count, sizeof(*s->footprints));
+    if ((!s->pads && board->pad_count) || (!s->graphics && board->graphic_count) ||
+        (!s->footprints && board->component_count)) goto failed;
+    for (size_t i = 0; i < board->component_count; ++i) s->footprints[i] = empty_box();
     box_t all = empty_box(), outline = empty_box();
     for (size_t i = 0; i < board->graphic_count; ++i) {
         const pcb_graphic_t *g = &board->graphics[i];
@@ -310,6 +320,15 @@ pcb_scene_t *pcb_scene_create(const pcb_board_t *board)
         if (s->failed) goto failed;
         s->graphics[i] = finish(s, first);
         if (g->kind == PCB_TEXT) include(&s->graphics[i].box, g->data.text.origin);
+        if (g->component < board->component_count && g->kind != PCB_TEXT && s->graphics[i].count) {
+            box_t body = s->graphics[i].box;
+            double half = graphic_stroke(g) / 2;
+            body.left -= half;
+            body.top -= half;
+            body.right += half;
+            body.bottom += half;
+            merge(&s->footprints[g->component], body);
+        }
         merge(&all, s->graphics[i].box);
         if (g->layer == PCB_OUTLINE) merge(&outline, s->graphics[i].box);
     }
@@ -319,9 +338,9 @@ pcb_scene_t *pcb_scene_create(const pcb_board_t *board)
         if (s->failed) goto failed;
         s->pads[i] = finish(s, first);
         merge(&all, s->pads[i].box);
+        if (board->pads[i].component < board->component_count)
+            merge(&s->footprints[board->pads[i].component], s->pads[i].box);
     }
-    for (size_t i = 0; i < board->via_count; ++i)
-        merge(&all, around(board->vias[i].center, fabs(board->vias[i].diameter)/2));
     s->bounds = outline.right > outline.left && outline.bottom > outline.top ? outline : all;
     if (s->bounds.left > s->bounds.right) s->bounds = (box_t){ -1,-1,1,1 };
     return s;
@@ -333,7 +352,7 @@ failed:
 void pcb_scene_free(pcb_scene_t *s)
 {
     if (!s) return;
-    free(s->pads); free(s->graphics); free(s->edges); free(s);
+    free(s->footprints); free(s->pads); free(s->graphics); free(s->edges); free(s);
 }
 
 void pcb_view_fit(pcb_view_t *v, const pcb_scene_t *s, int width, int height)
@@ -344,15 +363,24 @@ void pcb_view_fit(pcb_view_t *v, const pcb_scene_t *s, int width, int height)
     v->scale = fmax(1e-9, 0.9*fmin(width/fmax(1.,b.right-b.left), height/fmax(1.,b.bottom-b.top)));
 }
 
+static box_t target_bounds(const pcb_scene_t *s, size_t pad)
+{
+    const pcb_pad_t *p = &s->board->pads[pad];
+    return p->component < s->board->component_count ? s->footprints[p->component] : s->pads[pad].box;
+}
+
 void pcb_view_focus(pcb_view_t *v, const pcb_scene_t *s, size_t pad)
 {
     if (pad >= s->board->pad_count) return;
     const pcb_pad_t *p = &s->board->pads[pad];
-    int side = p->component != PCB_NONE ? s->board->components[p->component].layer : p->layer;
+    int side = p->component < s->board->component_count ? s->board->components[p->component].layer : p->layer;
     if (side == PCB_TOP || side == PCB_BOTTOM) v->bottom = side == PCB_BOTTOM;
     v->layer = p->layer == PCB_MULTILAYER ? (v->bottom ? PCB_BOTTOM : PCB_TOP) : p->layer;
-    v->center = p->center;
-    v->scale = fmin(v->width,v->height)/fmax(24., 7*fmax(fabs(p->width),fabs(p->height)));
+    box_t box = target_bounds(s, pad);
+    v->center = (pcb_point_t){(box.left + box.right) / 2, (box.top + box.bottom) / 2};
+    /* Keep some adjacent board area visible and limit magnification for tiny footprints. */
+    v->scale = fmin(v->width / fmax(24., (box.right - box.left) * 1.6),
+                    v->height / fmax(24., (box.bottom - box.top) * 1.6));
 }
 
 void pcb_view_pan(pcb_view_t *v, double dx, double dy)
@@ -376,10 +404,16 @@ typedef struct {
     box_t window;
 } drawing_t;
 
-static pcb_point_t pixel(const pcb_view_t *v, pcb_point_t p)
+typedef struct { float x, y; } screen_point_t;
+
+static screen_point_t pixel(const pcb_view_t *v, pcb_point_t p)
 {
-    double x = (p.x - v->center.x)*v->scale, y = (p.y - v->center.y)*v->scale;
-    return (pcb_point_t){ (v->width-1)*0.5 + (v->bottom ? -x : x), (v->height-1)*0.5 + y };
+    /* Subtract in source precision before using P4's single-precision FPU. */
+    float scale = (float)v->scale;
+    float x = (float)(p.x - v->center.x) * scale;
+    float y = (float)(p.y - v->center.y) * scale;
+    return (screen_point_t){ (v->width - 1) * 0.5f + (v->bottom ? -x : x),
+                             (v->height - 1) * 0.5f + y };
 }
 
 static bool visible(const drawing_t *d, box_t b, double extra)
@@ -388,32 +422,38 @@ static bool visible(const drawing_t *d, box_t b, double extra)
            b.bottom + extra >= d->window.top && b.top - extra <= d->window.bottom;
 }
 
-static bool clip_axis(double a, double b, double max, double *lo, double *hi)
+static bool clip_axis(float a, float b, float max, float *lo, float *hi)
 {
     if (a == b) return a >= 0 && a <= max;
-    double t1 = -a/(b-a), t2 = (max-a)/(b-a);
-    *lo = fmax(*lo, fmin(t1,t2)); *hi = fmin(*hi, fmax(t1,t2));
+    float t1 = -a / (b - a), t2 = (max - a) / (b - a);
+    *lo = fmaxf(*lo, fminf(t1, t2));
+    *hi = fminf(*hi, fmaxf(t1, t2));
     return *hi >= *lo;
 }
 
-static void screen_line(const drawing_t *d, pcb_point_t a, pcb_point_t b, int width, uint32_t rgb)
+static void screen_line(const drawing_t *d, screen_point_t a, screen_point_t b, int width, uint32_t rgb)
 {
     if (!isfinite(a.x) || !isfinite(a.y) || !isfinite(b.x) || !isfinite(b.y)) return;
-    const pcb_view_t *v = d->v;
-    double lo = 0, hi = 1;
-    if (!clip_axis(a.x,b.x,v->width-1,&lo,&hi) || !clip_axis(a.y,b.y,v->height-1,&lo,&hi)) return;
-    double dx = b.x-a.x, dy = b.y-a.y;
-    d->paint->line(d->paint->ctx,
-        (int)lround(fmax(0,fmin(v->width-1,a.x+lo*dx))),
-        (int)lround(fmax(0,fmin(v->height-1,a.y+lo*dy))),
-        (int)lround(fmax(0,fmin(v->width-1,a.x+hi*dx))),
-        (int)lround(fmax(0,fmin(v->height-1,a.y+hi*dy))),width,rgb);
+    float right = (float)(d->v->width - 1), bottom = (float)(d->v->height - 1);
+    if (a.x < 0 || a.x > right || b.x < 0 || b.x > right ||
+        a.y < 0 || a.y > bottom || b.y < 0 || b.y > bottom) {
+        float lo = 0, hi = 1;
+        if (!clip_axis(a.x, b.x, right, &lo, &hi) ||
+            !clip_axis(a.y, b.y, bottom, &lo, &hi)) return;
+        float dx = b.x - a.x, dy = b.y - a.y;
+        b = (screen_point_t){fmaxf(0, fminf(right, a.x + hi * dx)),
+                             fmaxf(0, fminf(bottom, a.y + hi * dy))};
+        a = (screen_point_t){fmaxf(0, fminf(right, a.x + lo * dx)),
+                             fmaxf(0, fminf(bottom, a.y + lo * dy))};
+    }
+    d->paint->line(d->paint->ctx, (int)lroundf(a.x), (int)lroundf(a.y),
+                   (int)lroundf(b.x), (int)lroundf(b.y), width, rgb);
 }
 
 static void path_lines(const drawing_t *d, path_t path, double thickness, uint32_t color)
 {
     if (!visible(d, path.box, thickness/2)) return;
-    int width = (int)lround(fmax(1., fmin(64., thickness*d->v->scale)));
+    int width = (int)lround(fmax(1., fmin(64., thickness * d->v->scale)));
     const edge_t *edges = d->scene->edges;
     for (size_t i = path.first; i < path.first+path.count; ++i)
         screen_line(d, pixel(d->v,edges[i].a),pixel(d->v,edges[i].b),width,color);
@@ -422,9 +462,9 @@ static void path_lines(const drawing_t *d, path_t path, double thickness, uint32
 static void label(const drawing_t *d, pcb_point_t at, const char *value)
 {
     if (!d->paint->text || !value || !*value) return;
-    pcb_point_t p = pixel(d->v, at);
+    screen_point_t p = pixel(d->v, at);
     if (p.x < 0 || p.y < 0 || p.x > d->v->width-1 || p.y > d->v->height-1) return;
-    d->paint->text(d->paint->ctx,(int)lround(p.x),(int)lround(p.y),value,COLOR_SILK);
+    d->paint->text(d->paint->ctx,(int)lroundf(p.x),(int)lroundf(p.y),value,COLOR_SILK);
 }
 
 static bool graphic_layer(const pcb_view_t *v, int layer)
@@ -446,37 +486,30 @@ static void draw_graphics(const drawing_t *d, size_t net, const uint8_t *mask, b
         if (!graphic_layer(d->v, g->layer)) continue;
         bool is_region = g->kind == PCB_COPPERAREA || g->kind == PCB_SOLIDREGION;
         if (is_region != regions) continue;
-        double stroke = 0;
         uint32_t color = COLOR_TRACK;
         if (g->layer == PCB_OUTLINE || g->kind == PCB_HOLE) color = COLOR_EDGE;
         else if (g->layer == 3 || g->layer == 4) color = COLOR_SILK;
         else if (is_region) color = COLOR_REGION;
         if (highlighted(net, g->net, mask, i)) color = PCB_COLOR_NET;
-        switch (g->kind) {
-        case PCB_TRACK: stroke = g->data.track.width; break;
-        case PCB_ARC: stroke = g->data.arc.width; break;
-        case PCB_CIRCLE: stroke = g->data.circle.width; break;
-        case PCB_RECT: stroke = g->data.rect.stroke; break;
-        case PCB_TEXT:
+        if (g->kind == PCB_TEXT) {
             if (strcmp(g->data.text.type, "P") == 0 || strcmp(g->data.text.display, "none") != 0)
                 label(d, g->data.text.origin, g->data.text.value);
             continue;
-        default: break;
         }
-        path_lines(d, d->scene->graphics[i], stroke, color);
+        path_lines(d, d->scene->graphics[i], graphic_stroke(g), color);
     }
 }
 
-static void ring(const drawing_t *d, pcb_point_t center, double radius, int width, uint32_t color)
+static void ring(const drawing_t *d, screen_point_t center, float radius, int width, uint32_t color)
 {
-    if (radius < 0.8) {
+    if (radius < 0.8f) {
         screen_line(d,center,center,width,color);
         return;
     }
-    pcb_point_t last = { center.x + radius, center.y };
+    screen_point_t last = { center.x + radius, center.y };
     for (int i = 1; i <= 32; ++i) {
-        double a = i*(2*PI/32);
-        pcb_point_t next = { center.x + radius*cos(a), center.y + radius*sin(a) };
+        float a = i * (2.f * (float)PI / 32.f);
+        screen_point_t next = { center.x + radius * cosf(a), center.y + radius * sinf(a) };
         screen_line(d,last,next,width,color);
         last = next;
     }
@@ -486,6 +519,7 @@ void pcb_view_draw(const pcb_scene_t *s, const pcb_view_t *v, size_t current, bo
                    const uint8_t *pads, const uint8_t *vias, const uint8_t *graphics,
                    const pcb_painter_t *painter)
 {
+    (void)vias; /* Vias carry connectivity across layers and have no visible geometry. */
     if (!s || !v || !painter || !painter->line || v->width <= 0 || v->height <= 0 ||
         !isfinite(v->scale) || v->scale <= 0) return;
     drawing_t d = { .scene=s, .v=v, .paint=painter,
@@ -496,33 +530,27 @@ void pcb_view_draw(const pcb_scene_t *s, const pcb_view_t *v, size_t current, bo
     size_t net = selected && show_net ? b->pads[current].net : PCB_NONE;
     draw_graphics(&d,net,graphics,true);
     draw_graphics(&d,net,graphics,false);
-    for (size_t i = 0; i < b->via_count; ++i) {
-        const pcb_via_t *via = &b->vias[i];
-        double r = fabs(via->diameter)/2.;
-        if (!visible(&d, around(via->center,r), 0)) continue;
-        uint32_t color = highlighted(net,via->net,vias,i) ? PCB_COLOR_NET : COLOR_VIA;
-        pcb_point_t center = pixel(v,via->center);
-        ring(&d,center,r*v->scale,2,color);
-        if (via->hole_radius*v->scale > 2) ring(&d,center,via->hole_radius*v->scale,1,color);
-    }
     for (size_t i = 0; i < b->pad_count; ++i) {
         const pcb_pad_t *p = &b->pads[i];
         if ((p->layer != v->layer && p->layer != PCB_MULTILAYER) || !visible(&d,s->pads[i].box,0)) continue;
         uint32_t color = highlighted(net,p->net,pads,i) ? PCB_COLOR_NET : COLOR_PAD;
         path_lines(&d,s->pads[i],1.5/v->scale,color);
         if (p->slot.count >= 2) {
-            int width = (int)lround(fmax(1.,fmin(64.,2*p->hole_radius*v->scale)));
-            screen_line(&d,pixel(v,p->slot.items[0]),pixel(v,p->slot.items[1]),width,COLOR_VIA);
+            int width = (int)lround(fmax(1., fmin(64., 2 * p->hole_radius * v->scale)));
+            screen_line(&d,pixel(v,p->slot.items[0]),pixel(v,p->slot.items[1]),width,COLOR_PAD_HOLE);
         } else if (p->hole_radius*v->scale > 1) {
-            ring(&d,pixel(v,p->center),p->hole_radius*v->scale,1,COLOR_VIA);
+            ring(&d, pixel(v, p->center), (float)p->hole_radius * (float)v->scale, 1, COLOR_PAD_HOLE);
         }
     }
     if (selected) {
-        const pcb_pad_t *p = &b->pads[current];
-        pcb_point_t at = pixel(v,p->center);
-        double radius = fmax(7.,fmin(96.,0.6*hypot(p->width,p->height)*v->scale+3));
-        ring(&d,at,radius,2,PCB_COLOR_TARGET);
-        screen_line(&d,(pcb_point_t){at.x-5,at.y},(pcb_point_t){at.x+5,at.y},2,PCB_COLOR_TARGET);
-        screen_line(&d,(pcb_point_t){at.x,at.y-5},(pcb_point_t){at.x,at.y+5},2,PCB_COLOR_TARGET);
+        box_t box = target_bounds(s, current);
+        screen_point_t a = pixel(v, (pcb_point_t){box.left, box.top});
+        screen_point_t btm = pixel(v, (pcb_point_t){box.right, box.bottom});
+        const float gap = 4.f; /* Screen pixels of clearance from copper and silkscreen. */
+        float left = fminf(a.x, btm.x) - gap, right = fmaxf(a.x, btm.x) + gap;
+        float top = a.y - gap, bottom = btm.y + gap;
+        screen_point_t corners[] = {{left, top}, {right, top}, {right, bottom}, {left, bottom}};
+        for (size_t i = 0; i < 4; ++i)
+            screen_line(&d, corners[i], corners[(i + 1) % 4], 2, PCB_COLOR_TARGET);
     }
 }
